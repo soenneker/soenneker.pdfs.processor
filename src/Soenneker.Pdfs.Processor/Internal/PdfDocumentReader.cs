@@ -117,7 +117,8 @@ internal static class PdfDocumentReader
         if (filterValue == null)
         {
             document.DecodeBudget.Charge(0, streamObject.StreamData.Length);
-            return streamObject.StreamData.ToArray();
+            // Callers parse or recompress these document-owned bytes without modifying them.
+            return streamObject.StreamData;
         }
 
         var filters = new List<string>();

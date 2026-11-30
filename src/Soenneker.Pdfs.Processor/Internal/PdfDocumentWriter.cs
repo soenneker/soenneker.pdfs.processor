@@ -293,31 +293,66 @@ internal static class PdfDocumentWriter
 
     private static async ValueTask WriteString(Stream destination, PdfString value, CancellationToken cancellationToken)
     {
-        if (value.Hex)
+        const int chunkSize = 4096;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(chunkSize, 4L * value.Value.Length + 2));
+        try
         {
-            await WriteAscii(destination, "<" + Convert.ToHexString(value.Value) + ">", cancellationToken);
-            return;
-        }
-
-        await WriteAscii(destination, "(", cancellationToken);
-        foreach (byte character in value.Value)
-        {
-            string escaped = character switch
+            var count = 0;
+            buffer[count++] = value.Hex ? (byte)'<' : (byte)'(';
+            foreach (byte character in value.Value)
             {
-                (byte)'(' => "\\(",
-                (byte)')' => "\\)",
-                (byte)'\\' => "\\\\",
-                (byte)'\n' => "\\n",
-                (byte)'\r' => "\\r",
-                (byte)'\t' => "\\t",
-                (byte)'\b' => "\\b",
-                (byte)'\f' => "\\f",
-                < 32 or > 126 => $"\\{Convert.ToString(character, 8)!.PadLeft(3, '0')}",
-                _ => ((char)character).ToString(CultureInfo.InvariantCulture)
-            };
-            await WriteAscii(destination, escaped, cancellationToken);
+                if (buffer.Length - count < 4)
+                {
+                    await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+                    count = 0;
+                }
+
+                if (value.Hex)
+                {
+                    buffer[count++] = "0123456789ABCDEF"u8[character >> 4];
+                    buffer[count++] = "0123456789ABCDEF"u8[character & 15];
+                    continue;
+                }
+
+                byte escape = character switch
+                {
+                    (byte)'(' or (byte)')' or (byte)'\\' => character,
+                    10 => (byte)'n',
+                    13 => (byte)'r',
+                    9 => (byte)'t',
+                    8 => (byte)'b',
+                    12 => (byte)'f',
+                    _ => 0
+                };
+
+                if (escape != 0)
+                {
+                    buffer[count++] = (byte)'\\';
+                    buffer[count++] = escape;
+                }
+                else if (character is < 32 or > 126)
+                {
+                    buffer[count++] = (byte)'\\';
+                    buffer[count++] = (byte)('0' + (character >> 6));
+                    buffer[count++] = (byte)('0' + ((character >> 3) & 7));
+                    buffer[count++] = (byte)('0' + (character & 7));
+                }
+                else
+                    buffer[count++] = character;
+            }
+
+            if (count == buffer.Length)
+            {
+                await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+                count = 0;
+            }
+            buffer[count++] = value.Hex ? (byte)'>' : (byte)')';
+            await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
         }
-        await WriteAscii(destination, ")", cancellationToken);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
     private static string EscapeName(string value)

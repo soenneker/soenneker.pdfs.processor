@@ -80,6 +80,25 @@ public sealed partial class PdfProcessorTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask ReplaceText_handles_adjacent_matches_empty_fragments_and_followup_edits(CancellationToken cancellationToken)
+    {
+        using MemoryStream source = CreateRawTextPdf("[(abababa) 10 () 20 <62 61 62> 30 (tail)] TJ");
+        using var output = new MemoryStream();
+        PdfProcessResult result = await _processor.ReplaceText(source, output,
+        [
+            new PdfTextReplacement { Search = "ab", Replacement = "XYZ" },
+            new PdfTextReplacement { Search = "YZ", Replacement = "" }
+        ], new PdfReplaceOptions { Output = NoCompression() }, cancellationToken);
+
+        await Assert.That(result.Replacements[0].ReplacementCount).IsEqualTo(5);
+        await Assert.That(result.Replacements[0].CrossFragmentReplacementCount).IsEqualTo(1);
+        await Assert.That(result.Replacements[1].ReplacementCount).IsEqualTo(5);
+        string pdf = GetPdfText(output);
+        await Assert.That(pdf).Contains("[(XXXX) 10 () 20 <58> 30 (tail)]");
+        AssertXrefOffsets(pdf);
+    }
+
+    [Test]
     public async ValueTask ReplaceText_can_disable_cross_fragment_matching(CancellationToken cancellationToken)
     {
         using MemoryStream source = CreateRawTextPdf("[(TO) 0 (KEN)] TJ");

@@ -6,6 +6,7 @@ using Soenneker.Pdfs.Processor.Options;
 using Soenneker.Utils.File.Abstract;
 using Soenneker.Utils.MemoryStream.Abstract;
 using Soenneker.Utils.Path.Abstract;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Soenneker.Pdfs.Processor;
@@ -205,7 +206,7 @@ public sealed class PdfProcessor : IPdfProcessor
             if (replacement.Replacement == null)
                 throw new ArgumentException("PDF replacement text cannot be null.", nameof(replacements));
 
-            bool unsupported = options.RequireSingleByteReplacement && replacement.Replacement.Any(static character => character > byte.MaxValue);
+            bool unsupported = options.RequireSingleByteReplacement && replacement.Replacement.AsSpan().ContainsAnyExceptInRange('\0', '\u00ff');
             result[index++] = new ReplacementState(replacement, unsupported);
         }
         return result;
@@ -215,12 +216,13 @@ public sealed class PdfProcessor : IPdfProcessor
         bool matchAcrossTextFragments, bool matchAcrossTextOperators)
     {
         var changed = false;
+        var fragments = new List<PdfString>();
         for (var operationIndex = 0; operationIndex < content.Entries.Count; operationIndex++)
         {
             if (content.Entries[operationIndex] is not PdfContentOperation operation || operation.Name is not ("Tj" or "TJ" or "'" or "\""))
                 continue;
 
-            var fragments = new List<PdfString>();
+            fragments.Clear();
             CollectStrings(operation.Operands, fragments);
             if (matchAcrossTextOperators && operation.Name is "Tj" or "TJ")
             {
@@ -233,7 +235,7 @@ public sealed class PdfProcessor : IPdfProcessor
             }
 
             if (matchAcrossTextFragments)
-                changed |= ReplaceInFragments(fragments, states, pageNumber, comparison);
+                changed |= ReplaceInFragments(CollectionsMarshal.AsSpan(fragments), states, pageNumber, comparison);
             else
                 foreach (PdfString fragment in fragments)
                     changed |= ReplaceInFragments([fragment], states, pageNumber, comparison);
@@ -241,7 +243,7 @@ public sealed class PdfProcessor : IPdfProcessor
         return changed;
     }
 
-    private static void CollectStrings(IEnumerable<PdfValue> values, List<PdfString> fragments)
+    private static void CollectStrings(List<PdfValue> values, List<PdfString> fragments)
     {
         foreach (PdfValue value in values)
         {
@@ -252,11 +254,12 @@ public sealed class PdfProcessor : IPdfProcessor
         }
     }
 
-    private static bool ReplaceInFragments(List<PdfString> fragments, ReplacementState[] states, int pageNumber, StringComparison comparison)
+    private static bool ReplaceInFragments(ReadOnlySpan<PdfString> fragments, ReplacementState[] states, int pageNumber, StringComparison comparison)
     {
-        if (fragments.Count == 0)
+        if (fragments.IsEmpty)
             return false;
         var changed = false;
+        string? logicalText = null;
         foreach (ReplacementState state in states)
         {
             if (!state.IsEligible(pageNumber))
@@ -264,10 +267,11 @@ public sealed class PdfProcessor : IPdfProcessor
             int remaining = state.Replacement.MaximumReplacements is int maximum ? maximum - state.Count : int.MaxValue;
             if (remaining <= 0)
                 continue;
-            int replaced = ReplaceAcrossFragments(fragments, state.Replacement.Search, state.Replacement.Replacement, comparison, remaining,
-                out int crossFragmentCount);
+            logicalText ??= DecodeFragments(fragments);
+            int replaced = ReplaceAcrossFragments(fragments, logicalText, state, comparison, remaining, out int crossFragmentCount);
             if (replaced == 0)
                 continue;
+            logicalText = null;
             state.Count += replaced;
             state.CrossFragmentCount += crossFragmentCount;
             state.Pages.Add(pageNumber);
@@ -276,61 +280,86 @@ public sealed class PdfProcessor : IPdfProcessor
         return changed;
     }
 
-    private static int ReplaceAcrossFragments(List<PdfString> fragments, string search, string replacement, StringComparison comparison, int maximum,
-        out int crossFragmentCount)
+    private static string DecodeFragments(ReadOnlySpan<PdfString> fragments)
     {
-        crossFragmentCount = 0;
-        string logicalText = string.Concat(fragments.Select(static fragment => Encoding.Latin1.GetString(fragment.Value)));
-        var matches = new List<int>();
-        var searchFrom = 0;
-        while (matches.Count < maximum)
-        {
-            int match = logicalText.IndexOf(search, searchFrom, comparison);
-            if (match < 0)
-                break;
-            matches.Add(match);
-            searchFrom = match + search.Length;
-        }
+        if (fragments.Length == 1)
+            return Encoding.Latin1.GetString(fragments[0].Value);
 
-        if (matches.Count == 0)
-            return 0;
+        int length = 0;
+        foreach (PdfString fragment in fragments)
+            length = checked(length + fragment.Value.Length);
 
-        byte[] replacementBytes = Encoding.Latin1.GetBytes(replacement);
-        for (int matchIndex = matches.Count - 1; matchIndex >= 0; matchIndex--)
+        return string.Create(length, fragments, static (destination, source) =>
         {
-            int match = matches[matchIndex];
-            FragmentPosition start = Locate(fragments, match);
-            FragmentPosition end = Locate(fragments, match + search.Length - 1);
-            PdfString startFragment = fragments[start.Index];
-            if (start.Index == end.Index)
+            foreach (PdfString fragment in source)
             {
-                byte[] current = startFragment.Value;
-                startFragment.Value = [.. current.AsSpan(0, start.Offset), .. replacementBytes, .. current.AsSpan(end.Offset + 1)];
+                int written = Encoding.Latin1.GetChars(fragment.Value, destination);
+                destination = destination[written..];
             }
-            else
-            {
-                byte[] suffix = fragments[end.Index].Value[(end.Offset + 1)..];
-                startFragment.Value = [.. startFragment.Value.AsSpan(0, start.Offset), .. replacementBytes];
-                for (int index = start.Index + 1; index < end.Index; index++)
-                    fragments[index].Value = [];
-                fragments[end.Index].Value = suffix;
-                crossFragmentCount++;
-            }
-        }
-        return matches.Count;
+        });
     }
 
-    private static FragmentPosition Locate(List<PdfString> fragments, int characterIndex)
+    private static int ReplaceAcrossFragments(ReadOnlySpan<PdfString> fragments, string logicalText, ReplacementState state,
+        StringComparison comparison, int maximum, out int crossFragmentCount)
     {
-        var offset = 0;
-        for (var index = 0; index < fragments.Count; index++)
+        crossFragmentCount = 0;
+        string search = state.Replacement.Search;
+        int match = logicalText.IndexOf(search, comparison);
+        if (match < 0)
+            return 0;
+
+        // Latin-1 maps each original byte to one character. Track offsets in the original
+        // text so replacing earlier fragments never shifts later match positions.
+        byte[] replacement = state.ReplacementBytes;
+        int offset = 0;
+        int consumed = 0;
+        int replaced = 0;
+        List<int> starts = [];
+        foreach (PdfString fragment in fragments)
         {
-            int length = fragments[index].Value.Length;
-            if (characterIndex < offset + length)
-                return new FragmentPosition(index, characterIndex - offset);
-            offset += length;
+            byte[] input = fragment.Value;
+            int end = offset + input.Length;
+            int prefix = Math.Clamp(consumed - offset, 0, input.Length);
+            starts.Clear();
+            int outputLength = input.Length - prefix;
+
+            while (match >= 0 && match < end)
+            {
+                starts.Add(match - offset);
+                consumed = match + search.Length;
+                int removed = Math.Min(consumed, end) - match;
+                outputLength = checked(outputLength - removed + replacement.Length);
+                if (consumed > end)
+                    crossFragmentCount++;
+
+                replaced++;
+                match = replaced == maximum ? -1 : logicalText.IndexOf(search, consumed, comparison);
+            }
+
+            // A replacement belongs to the fragment containing its first byte. Later
+            // fragments keep their positioning operands and lose only the covered prefix.
+            if (starts.Count != 0 || prefix != 0)
+            {
+                byte[] output = outputLength == 0 ? [] : GC.AllocateUninitializedArray<byte>(outputLength);
+                Span<byte> remaining = output;
+                int cursor = prefix;
+                foreach (int start in starts)
+                {
+                    input.AsSpan(cursor, start - cursor).CopyTo(remaining);
+                    remaining = remaining[(start - cursor)..];
+                    replacement.CopyTo(remaining);
+                    remaining = remaining[replacement.Length..];
+                    cursor = Math.Min(input.Length, start + search.Length);
+                }
+                input.AsSpan(cursor).CopyTo(remaining);
+                fragment.Value = output;
+            }
+
+            if (match < 0 && consumed <= end)
+                break;
+            offset = end;
         }
-        throw new InvalidOperationException("The PDF text-fragment position could not be resolved.");
+        return replaced;
     }
 
     private static List<PdfTextReplacementResult> CreateReplacementResults(ReplacementState[] states)

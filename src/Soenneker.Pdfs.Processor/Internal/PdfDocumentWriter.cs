@@ -1,9 +1,7 @@
 using Soenneker.Pdfs.Processor.Enums;
 using Soenneker.Pdfs.Processor.Options;
 using Soenneker.Utils.MemoryStream.Abstract;
-using Soenneker.Utils.PooledStringBuilders;
 using System.Buffers;
-using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 
@@ -29,13 +27,17 @@ internal static class PdfDocumentWriter
 
         PruneUnreachableObjects(document);
 
-        var offsets = new Dictionary<int, long>();
+        int[] numbers = new int[document.Objects.Count];
+        document.Objects.Keys.CopyTo(numbers, 0);
+        Array.Sort(numbers);
+        var offsets = new long[numbers.Length];
         await WriteAscii(destination, "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n", cancellationToken);
 
-        foreach (PdfIndirectObject indirect in document.Objects.Values.OrderBy(value => value.Number))
+        for (int i = 0; i < numbers.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            offsets[indirect.Number] = destination.Position;
+            PdfIndirectObject indirect = document.Objects[numbers[i]];
+            offsets[i] = destination.Position;
             await WriteAscii(destination, $"{indirect.Number} {indirect.Generation} obj\n", cancellationToken);
 
             if (indirect.StreamData != null)
@@ -58,9 +60,8 @@ internal static class PdfDocumentWriter
         }
 
         long xrefOffset = destination.Position;
-        long size = document.Objects.Count == 0 ? 1 : (long)document.Objects.Keys.Max() + 1;
+        long size = numbers.Length == 0 ? 1 : (long)numbers[^1] + 1;
         await WriteAscii(destination, "xref\n0 1\n0000000000 65535 f \n", cancellationToken);
-        int[] numbers = offsets.Keys.Order().ToArray();
         for (var index = 0; index < numbers.Length;)
         {
             int start = index++;
@@ -70,7 +71,7 @@ internal static class PdfDocumentWriter
             for (int entry = start; entry < index; entry++)
             {
                 int number = numbers[entry];
-                await WriteAscii(destination, $"{offsets[number]:0000000000} {document.Objects[number].Generation:00000} n \n", cancellationToken);
+                await WriteAscii(destination, $"{offsets[entry]:0000000000} {document.Objects[number].Generation:00000} n \n", cancellationToken);
             }
         }
 
@@ -160,8 +161,10 @@ internal static class PdfDocumentWriter
 
     private static void RecompressStreams(PdfDocumentModel document, PdfCompressionProfile profile, IMemoryStreamUtil memoryStreamUtil)
     {
-        foreach (PdfIndirectObject streamObject in document.Objects.Values.Where(value => value.StreamData != null))
+        foreach (PdfIndirectObject streamObject in document.Objects.Values)
         {
+            if (streamObject.StreamData == null)
+                continue;
             var dictionary = (PdfDictionary)streamObject.Value;
             if (dictionary.Get("DecodeParms") != null)
                 continue;
@@ -190,8 +193,12 @@ internal static class PdfDocumentWriter
         if (document.InfoReference != null)
             Visit(document.InfoReference, document, reachable);
 
-        foreach (int objectNumber in document.Objects.Keys.Where(number => !reachable.Contains(number)).ToArray())
-            document.Objects.Remove(objectNumber);
+        // Dictionary.Remove does not invalidate the key enumerator on modern .NET.
+        foreach (int objectNumber in document.Objects.Keys)
+        {
+            if (!reachable.Contains(objectNumber))
+                document.Objects.Remove(objectNumber);
+        }
     }
 
     private static void Visit(PdfValue value, PdfDocumentModel document, HashSet<int> reachable, int depth = 0)
@@ -357,21 +364,49 @@ internal static class PdfDocumentWriter
 
     private static string EscapeName(string value)
     {
-        var builder = new PooledStringBuilder(value.Length);
-        foreach (byte character in Encoding.Latin1.GetBytes(value))
+        static bool RequiresEscape(char c) => c is < '!' or > '~' or '#' or '%' or '/' or '(' or ')' or '<' or '>' or '[' or ']' or '{' or '}';
+
+        int length = value.Length;
+        foreach (char c in value)
         {
-            if (character is < 33 or > 126 or (byte)'#' or (byte)'%' or (byte)'/' or (byte)'(' or (byte)')' or (byte)'<' or (byte)'>' or
-                (byte)'[' or (byte)']' or (byte)'{' or (byte)'}')
-            {
-                builder.Append('#');
-                builder.Append(character.ToString("X2", CultureInfo.InvariantCulture));
-            }
-            else
-                builder.Append((char)character);
+            if (RequiresEscape(c))
+                length = checked(length + 2);
         }
-        return builder.ToStringAndDispose();
+
+        if (length == value.Length)
+            return value;
+
+        // PDF names are decoded as Latin-1 by PdfSyntaxReader.
+        return string.Create(length, value, static (destination, name) =>
+        {
+            const string hex = "0123456789ABCDEF";
+            int index = 0;
+            foreach (char c in name)
+            {
+                if (RequiresEscape(c))
+                {
+                    destination[index++] = '#';
+                    destination[index++] = hex[c >> 4];
+                    destination[index++] = hex[c & 15];
+                }
+                else
+                    destination[index++] = c;
+            }
+        });
     }
 
-    private static ValueTask WriteAscii(Stream destination, string value, CancellationToken cancellationToken) =>
-        destination.WriteAsync(Encoding.Latin1.GetBytes(value), cancellationToken);
+    private static ValueTask WriteAscii(Stream destination, string value, CancellationToken cancellationToken)
+    {
+        // Only the built-in MemoryStream guarantees a synchronous in-memory write.
+        if (destination.GetType() == typeof(MemoryStream) && value.Length <= 256)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Span<byte> bytes = stackalloc byte[value.Length];
+            int written = Encoding.Latin1.GetBytes(value, bytes);
+            destination.Write(bytes[..written]);
+            return ValueTask.CompletedTask;
+        }
+
+        return destination.WriteAsync(Encoding.Latin1.GetBytes(value), cancellationToken);
+    }
 }

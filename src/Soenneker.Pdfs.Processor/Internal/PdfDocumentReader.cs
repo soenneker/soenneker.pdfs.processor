@@ -155,7 +155,7 @@ internal static class PdfDocumentReader
 
     private static byte[] Inflate(byte[] value, IMemoryStreamUtil memoryStreamUtil, PdfDecodeBudget budget)
     {
-        using MemoryStream input = memoryStreamUtil.GetSync(value);
+        using var input = new MemoryStream(value, writable: false);
         using var inflater = new ZLibStream(input, CompressionMode.Decompress);
         using var output = new PdfDecodedStream(memoryStreamUtil.GetSync(), budget);
         inflater.CopyTo(output);
@@ -310,9 +310,14 @@ internal static class PdfDocumentReader
 
     private static void ExpandObjectStreams(PdfDocumentModel document, IMemoryStreamUtil memoryStreamUtil)
     {
-        PdfIndirectObject[] objectStreams = document.Objects.Values
-            .Where(value => value.StreamData != null && value.Value is PdfDictionary dictionary && dictionary.GetName("Type", document) == "ObjStm")
-            .ToArray();
+        List<PdfIndirectObject>? objectStreams = null;
+        foreach (PdfIndirectObject value in document.Objects.Values)
+        {
+            if (value.StreamData != null && value.Value is PdfDictionary dictionary && dictionary.GetName("Type", document) == "ObjStm")
+                (objectStreams ??= []).Add(value);
+        }
+        if (objectStreams == null)
+            return;
 
         foreach (PdfIndirectObject objectStream in objectStreams)
         {
@@ -340,11 +345,11 @@ internal static class PdfDocumentReader
                 document.DecodeBudget.CancellationToken.ThrowIfCancellationRequested();
                 if (entries[index].Number <= 0 || entries[index].Offset < 0 || entries[index].Offset >= decoded.Length - first)
                     throw new InvalidDataException("Invalid PDF object-stream entry.");
-                var valueReader = new PdfSyntaxReader(decoded, first + entries[index].Offset);
+                headerReader.Position = first + entries[index].Offset;
                 document.Objects.TryAdd(entries[index].Number, new PdfIndirectObject
                 {
                     Number = entries[index].Number,
-                    Value = valueReader.ReadValue()
+                    Value = headerReader.ReadValue()
                 });
             }
         }
@@ -352,10 +357,12 @@ internal static class PdfDocumentReader
 
     private static void ResolveDocumentReferences(PdfDocumentModel document)
     {
-        PdfDictionary? xref = document.Objects.Values
-            .Select(static value => value.Value)
-            .OfType<PdfDictionary>()
-            .LastOrDefault(dictionary => dictionary.GetName("Type", document) == "XRef");
+        PdfDictionary? xref = null;
+        foreach (PdfIndirectObject value in document.Objects.Values)
+        {
+            if (value.Value is PdfDictionary dictionary && dictionary.GetName("Type", document) == "XRef")
+                xref = dictionary;
+        }
         document.RootReference ??= xref?.Get("Root") as PdfReference;
         document.InfoReference ??= xref?.Get("Info") as PdfReference;
         document.EncryptReference ??= xref?.Get("Encrypt") as PdfReference;

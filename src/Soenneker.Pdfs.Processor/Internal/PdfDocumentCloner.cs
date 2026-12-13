@@ -57,7 +57,7 @@ internal static class PdfDocumentCloner
         }
         map[sourcePageReference.ObjectNumber] = pageReference;
 
-        var clonedItems = new Dictionary<string, PdfValue>(StringComparer.Ordinal);
+        var clonedItems = new Dictionary<string, PdfValue>(pageItems.Count + 1, StringComparer.Ordinal);
         foreach ((string key, PdfValue value) in pageItems)
             clonedItems[key] = CloneValue(source, destination, value, map);
 
@@ -84,7 +84,8 @@ internal static class PdfDocumentCloner
         var destinationObject = new PdfIndirectObject { Number = number, Value = PdfNull.Instance };
         destination.Objects[number] = destinationObject;
         destinationObject.Value = CloneValue(source, destination, sourceObject.Value, map, depth + 1);
-        destinationObject.StreamData = sourceObject.StreamData?.ToArray();
+        // Stream and string edits replace entire byte arrays. The merge never mutates their contents.
+        destinationObject.StreamData = sourceObject.StreamData;
         return destinationReference;
     }
 
@@ -93,17 +94,30 @@ internal static class PdfDocumentCloner
     {
         PdfProcessingLimits.CheckDepth(depth);
         source.DecodeBudget.CancellationToken.ThrowIfCancellationRequested();
+        if (value is PdfArray array)
+        {
+            var items = new List<PdfValue>(array.Items.Count);
+            foreach (PdfValue item in array.Items)
+                items.Add(CloneValue(source, destination, item, map, depth + 1));
+            return new PdfArray(items);
+        }
+
+        if (value is PdfDictionary dictionary)
+        {
+            var items = new Dictionary<string, PdfValue>(dictionary.Items.Count, StringComparer.Ordinal);
+            foreach ((string key, PdfValue item) in dictionary.Items)
+                items.Add(key, CloneValue(source, destination, item, map, depth + 1));
+            return new PdfDictionary(items);
+        }
+
         return value switch
         {
             PdfNull => PdfNull.Instance,
             PdfBoolean boolean => boolean,
             PdfNumber number => number,
             PdfName name => name,
-            PdfString text => new PdfString(text.Value.ToArray(), text.Hex),
+            PdfString text => new PdfString(text.Value, text.Hex),
             PdfReference reference => CloneReference(source, destination, reference, map, depth + 1),
-            PdfArray array => new PdfArray(array.Items.Select(item => CloneValue(source, destination, item, map, depth + 1)).ToList()),
-            PdfDictionary dictionary => new PdfDictionary(dictionary.Items
-                .ToDictionary(item => item.Key, item => CloneValue(source, destination, item.Value, map, depth + 1), StringComparer.Ordinal)),
             _ => throw new InvalidDataException($"Unsupported PDF value type {value.GetType().Name}.")
         };
     }
@@ -130,6 +144,7 @@ internal static class PdfDocumentCloner
     {
         if (document.Objects.Count >= PdfProcessingLimits.MaximumObjects)
             throw new PdfLimitExceededException("The merged PDF exceeds the object limit.");
-        return document.Objects.Count == 0 ? 1 : checked(document.Objects.Keys.Max() + 1);
+        // Merge destinations start at 1 and append consecutively until the writer prunes them.
+        return document.Objects.Count + 1;
     }
 }

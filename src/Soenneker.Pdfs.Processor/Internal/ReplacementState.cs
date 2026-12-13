@@ -15,6 +15,10 @@ internal sealed class ReplacementState
 
     internal PdfTextReplacement Replacement { get; }
 
+    private byte[]? _replacementBytes;
+
+    internal byte[] ReplacementBytes => _replacementBytes ??= System.Text.Encoding.Latin1.GetBytes(Replacement.Replacement);
+
     internal bool Unsupported { get; }
 
     internal int Count { get; set; }

@@ -140,7 +140,14 @@ internal sealed class PdfSyntaxReader
         if (Peek(0) != (byte)'/')
             throw Error("A PDF name was expected.");
         Position++;
-        var bytes = new List<byte>();
+        int start = Position;
+        while (Position < _data.Length && _data[Position] != (byte)'#' && !IsDelimiterOrWhiteSpace(_data[Position]))
+            Position++;
+        if (Position == _data.Length || _data[Position] != (byte)'#')
+            return new PdfName(Encoding.Latin1.GetString(_data, start, Position - start));
+
+        var bytes = new List<byte>(Position - start);
+        bytes.AddRange(_data.AsSpan(start, Position - start));
         while (Position < _data.Length && !IsDelimiterOrWhiteSpace(_data[Position]))
         {
             if (_data[Position] == (byte)'#' && Position + 2 < _data.Length && TryHex(_data[Position + 1], out int high) && TryHex(_data[Position + 2], out int low))
@@ -159,6 +166,14 @@ internal sealed class PdfSyntaxReader
     private PdfString ReadLiteralString()
     {
         Position++;
+        ReadOnlySpan<byte> rest = _data.AsSpan(Position);
+        int boundary = rest.IndexOfAny((byte)'(', (byte)')', (byte)'\\');
+        if (boundary >= 0 && rest[boundary] == (byte)')')
+        {
+            Position += boundary + 1;
+            return new PdfString(rest[..boundary].ToArray());
+        }
+
         var depth = 1;
         var bytes = new List<byte>();
         while (Position < _data.Length && depth > 0)
@@ -213,20 +228,27 @@ internal sealed class PdfSyntaxReader
     private PdfString ReadHexString()
     {
         Position++;
-        var digits = new List<int>();
+        int start = Position;
+        int digitCount = 0;
         while (Position < _data.Length && _data[Position] != (byte)'>')
         {
-            if (TryHex(_data[Position++], out int digit))
-                digits.Add(digit);
+            if (TryHex(_data[Position++], out _))
+                digitCount++;
         }
         if (Position >= _data.Length)
             throw Error("An unterminated PDF hex string was encountered.");
+
+        ReadOnlySpan<byte> digits = _data.AsSpan(start, Position - start);
         Position++;
-        if (digits.Count % 2 != 0)
-            digits.Add(0);
-        var value = new byte[digits.Count / 2];
-        for (var index = 0; index < value.Length; index++)
-            value[index] = (byte)(digits[index * 2] * 16 + digits[index * 2 + 1]);
+        var value = new byte[(digitCount + 1) / 2];
+        int nibble = 0;
+        foreach (byte character in digits)
+        {
+            if (!TryHex(character, out int digit))
+                continue;
+            value[nibble / 2] |= (byte)((nibble & 1) == 0 ? digit << 4 : digit);
+            nibble++;
+        }
         return new PdfString(value, true);
     }
 
@@ -263,9 +285,9 @@ internal sealed class PdfSyntaxReader
             decimalPoint |= _data[Position] == (byte)'.';
             Position++;
         }
-        string text = Encoding.ASCII.GetString(_data, start, Position - start);
+        ReadOnlySpan<byte> text = _data.AsSpan(start, Position - start);
         if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value))
-            throw Error($"Invalid PDF number '{text}'.");
+            throw Error($"Invalid PDF number '{Encoding.ASCII.GetString(text)}'.");
         return new PdfNumber(value, !decimalPoint);
     }
 

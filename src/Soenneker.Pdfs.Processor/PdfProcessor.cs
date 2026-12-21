@@ -243,8 +243,9 @@ public sealed class PdfProcessor : IPdfProcessor
         return changed;
     }
 
-    private static void CollectStrings(List<PdfValue> values, List<PdfString> fragments)
+    private static void CollectStrings(List<PdfValue>? values, List<PdfString> fragments)
     {
+        if (values == null) return;
         foreach (PdfValue value in values)
         {
             if (value is PdfString text)

@@ -12,7 +12,7 @@ internal sealed class PdfContentDocument
     {
         var result = new PdfContentDocument();
         var reader = new PdfSyntaxReader(data, 0);
-        var operands = new List<PdfValue>();
+        List<PdfValue>? operands = null;
 
         while (true)
         {
@@ -22,12 +22,11 @@ internal sealed class PdfContentDocument
 
             int tokenStart = reader.Position;
             if (reader.Current is (byte)'<' or (byte)'(' or (byte)'[' or (byte)'/' or
-                (byte)'+' or (byte)'-' or (byte)'.' or >= (byte)'0' and <= (byte)'9' or
-                (byte)'t' or (byte)'f' or (byte)'n')
+                (byte)'+' or (byte)'-' or (byte)'.' or >= (byte)'0' and <= (byte)'9')
             {
                 try
                 {
-                    operands.Add(reader.ReadValue());
+                    (operands ??= []).Add(reader.ReadValue());
                     continue;
                 }
                 catch (InvalidDataException)
@@ -40,21 +39,28 @@ internal sealed class PdfContentDocument
             if (operation.Length == 0)
                 throw new InvalidDataException($"An invalid PDF content token was encountered at byte {tokenStart}.");
 
+            // f and n are drawing operators. Avoid parsing them as malformed false/null values.
+            if (operation is "true" or "false" or "null")
+            {
+                (operands ??= []).Add(operation == "null" ? PdfNull.Instance : new PdfBoolean(operation == "true"));
+                continue;
+            }
+
             if (operation == "BI")
             {
-                if (operands.Count > 0)
+                if (operands is { Count: > 0 })
                     throw new InvalidDataException("An inline PDF image was preceded by unresolved operands.");
                 int end = FindInlineImageEnd(data, reader.Position);
-                result.Entries.Add(new PdfContentRaw(data.AsSpan(tokenStart, end - tokenStart).ToArray()));
+                result.Entries.Add(new PdfContentRaw(data.AsMemory(tokenStart, end - tokenStart)));
                 reader.Position = end;
                 continue;
             }
 
             result.Entries.Add(new PdfContentOperation(operation, operands));
-            operands = [];
+            operands = null;
         }
 
-        if (operands.Count > 0)
+        if (operands is { Count: > 0 })
             throw new InvalidDataException("The PDF content stream ended with unresolved operands.");
         return result;
     }
@@ -66,16 +72,19 @@ internal sealed class PdfContentDocument
         {
             if (entry is PdfContentRaw raw)
             {
-                output.Write(raw.Value);
+                output.Write(raw.Value.Span);
                 output.WriteByte((byte)'\n');
                 continue;
             }
 
             var operation = (PdfContentOperation)entry;
-            foreach (PdfValue operand in operation.Operands)
+            if (operation.Operands is { } operands)
             {
-                WriteValue(output, operand);
-                output.WriteByte((byte)' ');
+                foreach (PdfValue operand in operands)
+                {
+                    WriteValue(output, operand);
+                    output.WriteByte((byte)' ');
+                }
             }
             WriteAscii(output, operation.Name);
             output.WriteByte((byte)'\n');
@@ -130,7 +139,17 @@ internal sealed class PdfContentDocument
     {
         if (text.Hex)
         {
-            WriteAscii(output, "<" + Convert.ToHexString(text.Value) + ">");
+            output.WriteByte((byte)'<');
+            Span<byte> buffer = stackalloc byte[512];
+            ReadOnlySpan<byte> remaining = text.Value;
+            while (!remaining.IsEmpty)
+            {
+                int count = Math.Min(remaining.Length, buffer.Length / 2);
+                Convert.TryToHexString(remaining[..count], buffer, out int written);
+                output.Write(buffer[..written]);
+                remaining = remaining[count..];
+            }
+            output.WriteByte((byte)'>');
             return;
         }
 
@@ -148,7 +167,12 @@ internal sealed class PdfContentDocument
                 case (byte)'\n': WriteAscii(output, "\\n"); break;
                 case (byte)'\r': WriteAscii(output, "\\r"); break;
                 case (byte)'\t': WriteAscii(output, "\\t"); break;
-                case < 32 or > 126: WriteAscii(output, "\\" + Convert.ToString(character, 8)!.PadLeft(3, '0')); break;
+                case < 32 or > 126:
+                    output.WriteByte((byte)'\\');
+                    output.WriteByte((byte)('0' + (character >> 6)));
+                    output.WriteByte((byte)('0' + ((character >> 3) & 7)));
+                    output.WriteByte((byte)('0' + (character & 7)));
+                    break;
                 default: output.WriteByte(character); break;
             }
         }
@@ -177,6 +201,6 @@ internal sealed class PdfContentDocument
 
 internal abstract record PdfContentEntry;
 
-internal sealed record PdfContentOperation(string Name, List<PdfValue> Operands) : PdfContentEntry;
+internal sealed record PdfContentOperation(string Name, List<PdfValue>? Operands) : PdfContentEntry;
 
-internal sealed record PdfContentRaw(byte[] Value) : PdfContentEntry;
+internal sealed record PdfContentRaw(ReadOnlyMemory<byte> Value) : PdfContentEntry;

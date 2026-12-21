@@ -50,10 +50,10 @@ internal sealed class PdfSyntaxReader
     internal int ReadInteger()
     {
         SkipWhiteSpaceAndComments();
-        PdfNumber number = ReadNumber();
+        var number = ReadNumber();
         if (!number.IsInteger)
             throw Error("An integer was expected.");
-        return number.AsInt32();
+        return checked((int)number.Value);
     }
 
     internal void SkipWhiteSpaceAndComments()
@@ -254,27 +254,32 @@ internal sealed class PdfSyntaxReader
 
     private PdfValue ReadNumberOrReference()
     {
-        PdfNumber first = ReadNumber();
+        var first = ReadNumber();
         if (!first.IsInteger)
-            return first;
+            return new PdfNumber(first.Value);
 
         int afterFirst = Position;
         SkipWhiteSpaceAndComments();
         if (Position < _data.Length && _data[Position] is >= (byte)'0' and <= (byte)'9')
         {
-            PdfNumber second = ReadNumber();
-            if (second.IsInteger)
-            {
-                SkipWhiteSpaceAndComments();
-                if (TryReadKeyword("R"u8))
-                    return new PdfReference(first.AsInt32(), second.AsInt32());
-            }
+            var second = ReadNumber();
+            if (second.IsInteger && TryReadKeyword("R"u8))
+                return new PdfReference(checked((int)first.Value), checked((int)second.Value));
         }
+
         Position = afterFirst;
-        return first;
+        return first.Value switch
+        {
+            0 => Zero,
+            1 => One,
+            _ => new PdfNumber(first.Value, true)
+        };
     }
 
-    private PdfNumber ReadNumber()
+    private static readonly PdfNumber Zero = new(0, true);
+    private static readonly PdfNumber One = new(1, true);
+
+    private (double Value, bool IsInteger) ReadNumber()
     {
         int start = Position;
         if (Peek(0) is (byte)'+' or (byte)'-')
@@ -288,7 +293,7 @@ internal sealed class PdfSyntaxReader
         ReadOnlySpan<byte> text = _data.AsSpan(start, Position - start);
         if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value))
             throw Error($"Invalid PDF number '{Encoding.ASCII.GetString(text)}'.");
-        return new PdfNumber(value, !decimalPoint);
+        return (value, !decimalPoint);
     }
 
     private PdfValue ReadKeywordValue()
@@ -308,7 +313,22 @@ internal sealed class PdfSyntaxReader
         int start = Position;
         while (Position < _data.Length && !IsDelimiterOrWhiteSpace(_data[Position]))
             Position++;
-        return Encoding.ASCII.GetString(_data, start, Position - start);
+        ReadOnlySpan<byte> token = _data.AsSpan(start, Position - start);
+        if (token.Length == 1 && token[0] < 128)
+            return ((char)token[0]).ToString();
+        if (token.Length == 2)
+        {
+            if (token.SequenceEqual("Tj"u8)) return "Tj";
+            if (token.SequenceEqual("TJ"u8)) return "TJ";
+            if (token.SequenceEqual("BT"u8)) return "BT";
+            if (token.SequenceEqual("ET"u8)) return "ET";
+            if (token.SequenceEqual("Tf"u8)) return "Tf";
+            if (token.SequenceEqual("Td"u8)) return "Td";
+            if (token.SequenceEqual("Tm"u8)) return "Tm";
+            if (token.SequenceEqual("re"u8)) return "re";
+            if (token.SequenceEqual("cm"u8)) return "cm";
+        }
+        return Encoding.ASCII.GetString(token);
     }
 
     private byte Peek(int offset) => Position + offset < _data.Length ? _data[Position + offset] : (byte)0;

@@ -36,9 +36,6 @@ internal static class PdfDocumentCloner
         Dictionary<int, PdfReference> map)
     {
         PdfDictionary sourcePage = (PdfDictionary)source.Resolve(sourcePageReference)!;
-        var pageItems = new Dictionary<string, PdfValue>(sourcePage.Items, StringComparer.Ordinal);
-        MaterializeInheritedPageValues(source, sourcePage, pageItems);
-        pageItems.Remove("Parent");
 
         PdfDictionary destinationPages = (PdfDictionary)destination.Resolve(new PdfReference(2))!;
         var kids = (PdfArray)destinationPages.Items["Kids"];
@@ -57,9 +54,13 @@ internal static class PdfDocumentCloner
         }
         map[sourcePageReference.ObjectNumber] = pageReference;
 
-        var clonedItems = new Dictionary<string, PdfValue>(pageItems.Count + 1, StringComparer.Ordinal);
-        foreach ((string key, PdfValue value) in pageItems)
-            clonedItems[key] = CloneValue(source, destination, value, map);
+        var clonedItems = new Dictionary<string, PdfValue>(sourcePage.Items.Count, StringComparer.Ordinal);
+        foreach ((string key, PdfValue value) in sourcePage.Items)
+        {
+            if (key != "Parent")
+                clonedItems[key] = CloneValue(source, destination, value, map);
+        }
+        CloneInheritedPageValues(source, sourcePage, clonedItems, destination, map);
 
         clonedItems["Type"] = new PdfName("Page");
         clonedItems["Parent"] = new PdfReference(2);
@@ -122,21 +123,27 @@ internal static class PdfDocumentCloner
         };
     }
 
-    private static void MaterializeInheritedPageValues(PdfDocumentModel document, PdfDictionary page, Dictionary<string, PdfValue> result)
+    private static void CloneInheritedPageValues(PdfDocumentModel document, PdfDictionary page, Dictionary<string, PdfValue> result,
+        PdfDocumentModel destination, Dictionary<int, PdfReference> map)
     {
-        PdfDictionary? current = page;
-        var visited = new HashSet<int>();
-        while (current != null)
+        if (page.Get("Parent") is not PdfReference parent)
+            return;
+
+        HashSet<int>? visited = null;
+        while (document.Resolve(parent) is PdfDictionary current)
         {
             foreach (string key in InheritedPageKeys)
             {
                 if (!result.ContainsKey(key) && current.Get(key) is PdfValue inherited)
-                    result[key] = inherited;
+                    result[key] = CloneValue(document, destination, inherited, map);
             }
 
-            if (current.Get("Parent") is not PdfReference parent || !visited.Add(parent.ObjectNumber))
+            if (current.Get("Parent") is not PdfReference next)
                 break;
-            current = document.Resolve(parent) as PdfDictionary;
+            visited ??= [parent.ObjectNumber];
+            if (!visited.Add(next.ObjectNumber))
+                break;
+            parent = next;
         }
     }
 

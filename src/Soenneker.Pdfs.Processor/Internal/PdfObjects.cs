@@ -80,10 +80,15 @@ internal sealed class PdfDocumentModel
 
     internal PdfValue? Resolve(PdfValue? value)
     {
+        if (value is not PdfReference first)
+            return value;
+        if (!Objects.TryGetValue(first.ObjectNumber, out PdfIndirectObject? target))
+            return null;
+        value = target.Value;
         if (value is not PdfReference)
             return value;
 
-        var visited = new HashSet<int>();
+        var visited = new HashSet<int> { first.ObjectNumber };
         while (value is PdfReference reference)
         {
             if (!visited.Add(reference.ObjectNumber) || !Objects.TryGetValue(reference.ObjectNumber, out PdfIndirectObject? indirect))

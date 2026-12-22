@@ -22,6 +22,28 @@ public sealed partial class PdfProcessorTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask Merge_inherits_nearest_page_values_and_preserves_overrides(CancellationToken cancellationToken)
+    {
+        using MemoryStream source = WritePdf(
+        [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] /Rotate 90 /Resources 5 0 R >>",
+            "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 /Rotate 180 /CropBox [0 0 400 500] >>",
+            "<< /Type /Page /Parent 3 0 R /CropBox [0 0 200 300] >>",
+            "<< /ProcSet [/PDF] >>"
+        ]);
+        using var output = new MemoryStream();
+        await _processor.Merge([new PdfMergeSource { Stream = source }], output, new PdfMergeOptions { Output = NoCompression() }, cancellationToken);
+
+        string pdf = GetPdfText(output);
+        await Assert.That(pdf).Contains("/MediaBox [0 0 612 792]");
+        await Assert.That(pdf).Contains("/Rotate 180");
+        await Assert.That(pdf).Contains("/CropBox [0 0 200 300]");
+        await Assert.That(pdf).Contains("/ProcSet [/PDF]");
+        AssertXrefOffsets(pdf);
+    }
+
+    [Test]
     public async ValueTask Merge_preserves_pages_and_selected_ranges(CancellationToken cancellationToken)
     {
         using MemoryStream first = CreatePdf("First", 2);
